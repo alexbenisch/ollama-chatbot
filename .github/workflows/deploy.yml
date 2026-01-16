@@ -1,0 +1,209 @@
+name: Deploy to Production
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:  # Allow manual deployment
+
+jobs:
+  deploy:
+    name: Deploy to VPS
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Deploy to Hetzner VPS
+        uses: appleboy/ssh-action@v1.0.3
+        env:
+          POSTGRES_USER: ${{ secrets.POSTGRES_USER }}
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+          POSTGRES_DB: ${{ secrets.POSTGRES_DB }}
+          OLLAMA_MODEL: ${{ secrets.OLLAMA_MODEL }}
+          SECRET_KEY: ${{ secrets.SECRET_KEY }}
+          AUTH_USERNAME: ${{ secrets.AUTH_USERNAME }}
+          AUTH_PASSWORD: ${{ secrets.AUTH_PASSWORD }}
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USERNAME }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          port: 22
+          envs: POSTGRES_USER,POSTGRES_PASSWORD,POSTGRES_DB,OLLAMA_MODEL,SECRET_KEY,AUTH_USERNAME,AUTH_PASSWORD
+          script: |
+            set -e
+
+            echo "========================================="
+            echo "Starting deployment at $(date)"
+            echo "========================================="
+
+            # Configuration
+            APP_DIR="/opt/local-ollama-chatbot"
+            BACKUP_DIR="/opt/backups/chatbot"
+
+            # Create directories if they don't exist
+            sudo mkdir -p $APP_DIR
+            sudo mkdir -p $BACKUP_DIR
+            sudo chown -R $USER:$USER $APP_DIR
+
+            # Navigate to app directory
+            cd $APP_DIR
+
+            # Backup current .env file
+            if [ -f docker/.env ]; then
+              echo "Backing up .env file..."
+              cp docker/.env $BACKUP_DIR/.env.$(date +%Y%m%d_%H%M%S)
+            fi
+
+            # Pull latest code
+            echo "Pulling latest code from repository..."
+            if [ -d .git ]; then
+              git fetch origin main
+              git reset --hard origin/main
+              git clean -fd
+            else
+              git clone https://github.com/${{ github.repository }} .
+              git checkout main
+            fi
+
+            # Create .env file from environment variables (passed from GitHub Secrets)
+            echo "Creating .env file..."
+            cat > docker/.env <<ENVEOF
+            POSTGRES_USER=${POSTGRES_USER}
+            POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+            POSTGRES_DB=${POSTGRES_DB}
+            OLLAMA_MODEL=${OLLAMA_MODEL}
+            SECRET_KEY=${SECRET_KEY}
+            AUTH_USERNAME=${AUTH_USERNAME}
+            AUTH_PASSWORD=${AUTH_PASSWORD}
+            ENVEOF
+
+            echo "✓ .env file created"
+
+            # Navigate to docker directory
+            cd docker
+
+            # Backup database
+            echo "Backing up database..."
+            if docker ps | grep -q postgres; then
+              docker exec postgres pg_dump -U chatbot chatbot_db > $BACKUP_DIR/db_backup_$(date +%Y%m%d_%H%M%S).sql || true
+            fi
+
+            # Pull latest base images
+            echo "Pulling latest Docker images..."
+            docker-compose pull ollama postgres caddy
+
+            # Build custom images with no cache for clean build
+            echo "Building application images..."
+            docker-compose build --no-cache fastapi chat-ui
+
+            # Stop services gracefully
+            echo "Stopping current services..."
+            docker-compose down --remove-orphans
+
+            # Start services
+            echo "Starting services..."
+            docker-compose up -d
+
+            # Wait for services to start
+            echo "Waiting for services to initialize..."
+            sleep 15
+
+            # Check Ollama model
+            echo "Checking Ollama model..."
+            MODEL=$(grep OLLAMA_MODEL .env | cut -d '=' -f2)
+            echo "Expected model: $MODEL"
+
+            # Wait for Ollama to be ready
+            for i in {1..30}; do
+              if docker exec ollama ollama list &>/dev/null; then
+                echo "Ollama is ready"
+                break
+              fi
+              echo "Waiting for Ollama... ($i/30)"
+              sleep 2
+            done
+
+            # Pull model if not exists
+            if ! docker exec ollama ollama list | grep -q "${MODEL}"; then
+              echo "Pulling Ollama model: $MODEL (this may take a while)..."
+              docker exec ollama ollama pull $MODEL
+            else
+              echo "Model $MODEL already exists"
+            fi
+
+            # Pull embedding model for RAG
+            echo "Checking embedding model for RAG..."
+            if ! docker exec ollama ollama list | grep -q "nomic-embed-text"; then
+              echo "Pulling embedding model: nomic-embed-text..."
+              docker exec ollama ollama pull nomic-embed-text
+            else
+              echo "Embedding model already exists"
+            fi
+
+            # Display service status
+            echo ""
+            echo "========================================="
+            echo "Service Status:"
+            echo "========================================="
+            docker-compose ps
+
+            # Health checks
+            echo ""
+            echo "========================================="
+            echo "Running Health Checks:"
+            echo "========================================="
+
+            # Wait a bit more for services to be fully ready
+            sleep 5
+
+            # Check FastAPI health
+            if curl -sf http://localhost:8000/health > /dev/null; then
+              echo "✓ FastAPI: Healthy"
+            else
+              echo "✗ FastAPI: Health check failed"
+            fi
+
+            # Check if containers are running
+            if docker ps | grep -q ollama; then
+              echo "✓ Ollama: Running"
+            else
+              echo "✗ Ollama: Not running"
+            fi
+
+            if docker ps | grep -q postgres; then
+              echo "✓ PostgreSQL: Running"
+            else
+              echo "✗ PostgreSQL: Not running"
+            fi
+
+            if docker ps | grep -q caddy; then
+              echo "✓ Caddy: Running"
+            else
+              echo "✗ Caddy: Not running"
+            fi
+
+            # Show logs for debugging
+            echo ""
+            echo "========================================="
+            echo "Recent Logs:"
+            echo "========================================="
+            docker-compose logs --tail=20
+
+            echo ""
+            echo "========================================="
+            echo "Deployment completed at $(date)"
+            echo "========================================="
+            echo "Access your chatbot at: https://your-domain.example.com"
+            echo "API documentation: https://your-domain.example.com/docs"
+
+      - name: Send deployment notification
+        if: always()
+        run: |
+          if [ "${{ job.status }}" == "success" ]; then
+            echo "✓ Deployment successful"
+          else
+            echo "✗ Deployment failed"
+            exit 1
+          fi

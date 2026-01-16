@@ -1,0 +1,274 @@
+name: Test RAG System
+
+on:
+  workflow_dispatch:  # Manual trigger
+    inputs:
+      test_count:
+        description: 'Number of random questions to test'
+        required: false
+        type: number
+        default: 10
+  schedule:
+    # Run daily at 6 AM UTC
+    - cron: '0 6 * * *'
+
+env:
+  DEPLOY_PATH: /opt/ollama-chatbot
+  TEST_CONTAINER: rag-test-runner
+
+jobs:
+  test-rag:
+    name: Test RAG System
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup SSH
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.VPS_SSH_KEY }}
+
+      - name: Prepare test files
+        run: |
+          echo "Preparing test files..."
+
+          # Create test package
+          tar czf tests.tar.gz tests/ data/sample/
+
+      - name: Upload test files to server
+        run: |
+          echo "Uploading test files to server..."
+
+          scp -o StrictHostKeyChecking=no tests.tar.gz root@${{ secrets.VPS_HOST }}:/tmp/
+
+      - name: Setup test environment on server
+        run: |
+          ssh -o StrictHostKeyChecking=no root@${{ secrets.VPS_HOST }} << 'ENDSSH'
+            set -e
+
+            cd ${{ env.DEPLOY_PATH }}
+
+            echo "Extracting test files..."
+            tar xzf /tmp/tests.tar.gz
+            rm /tmp/tests.tar.gz
+
+            echo "Test files extracted"
+          ENDSSH
+
+      - name: Build test container
+        run: |
+          ssh -o StrictHostKeyChecking=no root@${{ secrets.VPS_HOST }} << 'ENDSSH'
+            set -e
+
+            cd ${{ env.DEPLOY_PATH }}
+
+            echo "Building test container..."
+
+            # Create Dockerfile for test runner
+            cat > Dockerfile.test << 'EOF'
+          FROM python:3.11-slim
+
+          WORKDIR /app
+
+          # Install system dependencies
+          RUN apt-get update && \
+              apt-get install -y --no-install-recommends sqlite3 && \
+              rm -rf /var/lib/apt/lists/*
+
+          # Install Python dependencies
+          COPY tests/requirements.txt /app/tests/
+          RUN pip install --no-cache-dir -r tests/requirements.txt
+
+          # Copy test files and data
+          COPY tests/ /app/tests/
+          COPY data/ /app/data/
+
+          # Set environment
+          ENV PYTHONUNBUFFERED=1
+
+          CMD ["pytest", "tests/test_rag_qa.py", "-v", "-s"]
+          EOF
+
+            # Build test image
+            docker build -f Dockerfile.test -t ${{ env.TEST_CONTAINER }} .
+
+            echo "Test container built"
+          ENDSSH
+
+      - name: Load test data
+        run: |
+          ssh -o StrictHostKeyChecking=no root@${{ secrets.VPS_HOST }} << 'ENDSSH'
+            set -e
+
+            cd ${{ env.DEPLOY_PATH }}
+
+            echo "Loading test data into SQLite..."
+
+            # Run data loader in test container
+            docker run --rm \
+              -v $(pwd)/tests:/app/tests \
+              -v $(pwd)/data:/app/data \
+              ${{ env.TEST_CONTAINER }} \
+              python tests/load_test_data.py
+
+            # Verify database was created
+            if [ -f tests/test_data.db ]; then
+              echo "Test database created successfully"
+
+              # Show statistics
+              docker run --rm \
+                -v $(pwd)/tests:/app/tests \
+                ${{ env.TEST_CONTAINER }} \
+                sqlite3 tests/test_data.db "SELECT COUNT(*) || ' Q&A pairs loaded' FROM qa_pairs"
+            else
+              echo "Failed to create test database"
+              exit 1
+            fi
+          ENDSSH
+
+      - name: Run RAG tests
+        run: |
+          ssh -o StrictHostKeyChecking=no root@${{ secrets.VPS_HOST }} << 'ENDSSH'
+            set -e
+
+            cd ${{ env.DEPLOY_PATH }}
+
+            echo "Running RAG tests..."
+
+            # Run pytest in test container, connected to Docker network
+            docker run --rm \
+              --network docker_default \
+              -v $(pwd)/tests:/app/tests \
+              -v $(pwd)/data:/app/data \
+              -e API_BASE_URL=http://fastapi:8000 \
+              -e AUTH_USERNAME=${{ secrets.AUTH_USERNAME }} \
+              -e AUTH_PASSWORD=${{ secrets.AUTH_PASSWORD }} \
+              ${{ env.TEST_CONTAINER }} \
+              pytest tests/test_rag_qa.py -v -s --tb=short
+
+            echo "Tests completed"
+          ENDSSH
+
+      - name: Run specific test scenarios
+        if: always()
+        run: |
+          ssh -o StrictHostKeyChecking=no root@${{ secrets.VPS_HOST }} << 'ENDSSH'
+            set -e
+
+            cd ${{ env.DEPLOY_PATH }}
+
+            echo ""
+            echo "Running specific test scenarios..."
+            echo "================================================"
+
+            # Test 1: API Health
+            echo ""
+            echo "Test 1: API Health Check"
+            docker run --rm \
+              --network docker_default \
+              -v $(pwd)/tests:/app/tests \
+              -e API_BASE_URL=http://fastapi:8000 \
+              -e AUTH_USERNAME=${{ secrets.AUTH_USERNAME }} \
+              -e AUTH_PASSWORD=${{ secrets.AUTH_PASSWORD }} \
+              ${{ env.TEST_CONTAINER }} \
+              pytest tests/test_rag_qa.py::TestRAGSystem::test_api_health -v || true
+
+            # Test 2: Database Integrity
+            echo ""
+            echo "Test 2: Database Integrity"
+            docker run --rm \
+              --network docker_default \
+              -v $(pwd)/tests:/app/tests \
+              ${{ env.TEST_CONTAINER }} \
+              pytest tests/test_rag_qa.py::TestDatabaseIntegrity -v || true
+
+            # Test 3: Unknown Question Handling
+            echo ""
+            echo "Test 3: Unknown Question Handling"
+            docker run --rm \
+              --network docker_default \
+              -v $(pwd)/tests:/app/tests \
+              -e API_BASE_URL=http://fastapi:8000 \
+              -e AUTH_USERNAME=${{ secrets.AUTH_USERNAME }} \
+              -e AUTH_PASSWORD=${{ secrets.AUTH_PASSWORD }} \
+              ${{ env.TEST_CONTAINER }} \
+              pytest tests/test_rag_qa.py::TestRAGSystem::test_unknown_question_strict_mode -v || true
+
+            echo ""
+            echo "Specific scenarios completed"
+          ENDSSH
+
+      - name: Generate test report
+        if: always()
+        run: |
+          ssh -o StrictHostKeyChecking=no root@${{ secrets.VPS_HOST }} << 'ENDSSH'
+            cd ${{ env.DEPLOY_PATH }}
+
+            echo ""
+            echo "Test Report Summary"
+            echo "============================================================"
+
+            # Count questions in database
+            TOTAL_QUESTIONS=$(docker run --rm \
+              -v $(pwd)/tests:/app/tests \
+              ${{ env.TEST_CONTAINER }} \
+              sqlite3 tests/test_data.db "SELECT COUNT(*) FROM qa_pairs" 2>/dev/null || echo "0")
+
+            echo "Total Questions in Database: $TOTAL_QUESTIONS"
+
+            # Show sample questions
+            echo ""
+            echo "Sample Questions:"
+            docker run --rm \
+              -v $(pwd)/tests:/app/tests \
+              ${{ env.TEST_CONTAINER }} \
+              sqlite3 tests/test_data.db "SELECT question FROM qa_pairs LIMIT 5" 2>/dev/null || true
+
+            echo ""
+            echo "============================================================"
+          ENDSSH
+
+      - name: Cleanup
+        if: always()
+        run: |
+          ssh -o StrictHostKeyChecking=no root@${{ secrets.VPS_HOST }} << 'ENDSSH'
+            cd ${{ env.DEPLOY_PATH }}
+
+            echo "Cleaning up..."
+
+            # Remove test database (keep other files for next run)
+            rm -f tests/test_data.db
+
+            # Remove test Docker image
+            docker rmi ${{ env.TEST_CONTAINER }} 2>/dev/null || true
+
+            echo "Cleanup complete"
+          ENDSSH
+
+      - name: Test summary
+        if: always()
+        run: |
+          cat << 'SUMMARY'
+
+          ============================================================
+                    RAG Test Summary
+          ============================================================
+
+          Status: ${{ job.status }}
+
+          Tests executed:
+          - API Health Check
+          - Database Integrity
+          - Random Q&A Sampling (10 iterations)
+          - Bulk Random Sampling
+          - Unknown Question Handling
+
+          Configuration:
+          - API Endpoint: http://fastapi:8000 (internal)
+          - Test Database: SQLite with Q&A pairs
+          - Network: docker_default
+          - Container: ${{ env.TEST_CONTAINER }}
+
+          SUMMARY

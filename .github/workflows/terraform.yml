@@ -1,0 +1,205 @@
+name: Terraform Infrastructure
+
+on:
+  workflow_dispatch:  # Manual trigger only for infrastructure changes
+    inputs:
+      action:
+        description: 'Terraform action to perform'
+        required: true
+        type: choice
+        options:
+          - plan
+          - apply
+          - destroy
+        default: 'plan'
+
+env:
+  TF_VERSION: '1.6.0'
+
+jobs:
+  terraform:
+    name: Terraform ${{ github.event.inputs.action }}
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: terraform
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Clean Terraform directory
+        run: |
+          rm -rf .terraform
+          rm -f terraform.tfstate*
+          rm -f tfplan
+
+      - name: Terraform Init
+        env:
+          TF_VAR_hcloud_token: ${{ secrets.HCLOUD_TOKEN }}
+        run: terraform init
+
+      - name: Terraform Validate
+        run: terraform validate
+
+      - name: Terraform Plan
+        if: github.event.inputs.action == 'plan' || github.event.inputs.action == 'apply'
+        env:
+          TF_VAR_hcloud_token: ${{ secrets.HCLOUD_TOKEN }}
+        run: terraform plan -out=tfplan
+
+      - name: Terraform Apply
+        if: github.event.inputs.action == 'apply'
+        env:
+          TF_VAR_hcloud_token: ${{ secrets.HCLOUD_TOKEN }}
+        run: terraform apply -auto-approve tfplan
+
+      - name: Terraform Destroy
+        if: github.event.inputs.action == 'destroy'
+        env:
+          TF_VAR_hcloud_token: ${{ secrets.HCLOUD_TOKEN }}
+        run: terraform destroy -auto-approve
+
+      - name: Get Server IP
+        if: github.event.inputs.action == 'apply'
+        env:
+          TF_VAR_hcloud_token: ${{ secrets.HCLOUD_TOKEN }}
+        run: |
+          echo "Server IP:"
+          terraform output -raw server_ip
+          echo ""
+          echo "Server IPv6:"
+          terraform output -raw server_ipv6
+          echo ""
+          echo "Update your GitHub Secrets with VPS_HOST=$(terraform output -raw server_ip)"
+
+      - name: Wait for server to be ready
+        if: github.event.inputs.action == 'apply'
+        run: |
+          SERVER_IP=$(terraform output -raw server_ip)
+          echo "Waiting for server $SERVER_IP to be ready..."
+
+          for i in {1..60}; do
+            if ssh -o StrictHostKeyChecking=no -o ConnectTimeout=5 root@$SERVER_IP "echo 'Server ready'" 2>/dev/null; then
+              echo "✓ Server is ready!"
+              break
+            fi
+            echo "Waiting... ($i/60)"
+            sleep 5
+          done
+
+      - name: Run server setup
+        if: github.event.inputs.action == 'apply'
+        env:
+          TF_VAR_hcloud_token: ${{ secrets.HCLOUD_TOKEN }}
+        run: |
+          SERVER_IP=$(terraform output -raw server_ip)
+          echo "Running setup on $SERVER_IP..."
+
+          ssh -o StrictHostKeyChecking=no root@$SERVER_IP << 'ENDSSH'
+            set -e
+
+            APP_USER="deploy"
+            APP_DIR="/opt/local-ollama-chatbot"
+            BACKUP_DIR="/opt/backups/chatbot"
+
+            echo "[1/5] Installing Docker Compose..."
+            if ! command -v docker-compose &> /dev/null; then
+              DOCKER_COMPOSE_VERSION=$(curl -s https://api.github.com/repos/docker/compose/releases/latest | grep 'tag_name' | cut -d\" -f4)
+              curl -L "https://github.com/docker/compose/releases/download/${DOCKER_COMPOSE_VERSION}/docker-compose-$(uname -s)-$(uname -m)" -o /usr/local/bin/docker-compose
+              chmod +x /usr/local/bin/docker-compose
+              echo "✓ Docker Compose installed: ${DOCKER_COMPOSE_VERSION}"
+            fi
+
+            echo "[2/5] Creating deployment user: $APP_USER..."
+            if ! id "$APP_USER" &>/dev/null; then
+              useradd -m -s /bin/bash $APP_USER
+              usermod -aG docker $APP_USER
+              usermod -aG sudo $APP_USER
+
+              mkdir -p /home/$APP_USER/.ssh
+              chmod 700 /home/$APP_USER/.ssh
+
+              if [ -f /root/.ssh/authorized_keys ]; then
+                cp /root/.ssh/authorized_keys /home/$APP_USER/.ssh/authorized_keys
+                chmod 600 /home/$APP_USER/.ssh/authorized_keys
+                chown -R $APP_USER:$APP_USER /home/$APP_USER/.ssh
+              fi
+
+              echo "✓ User $APP_USER created"
+            fi
+
+            echo "[3/5] Setting up directories..."
+            mkdir -p $APP_DIR
+            mkdir -p $BACKUP_DIR
+            chown -R $APP_USER:$APP_USER $APP_DIR
+            chown -R $APP_USER:$APP_USER $BACKUP_DIR
+            echo "✓ Directories created"
+
+            echo "[4/5] Configuring firewall (UFW)..."
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y ufw fail2ban unattended-upgrades
+            ufw --force reset
+            ufw default deny incoming
+            ufw default allow outgoing
+            ufw allow ssh
+            ufw allow 80/tcp
+            ufw allow 443/tcp
+            ufw --force enable
+            echo "✓ Firewall configured"
+
+            echo "[5/5] Optimizing system for Docker..."
+            # Increase file descriptors
+            if ! grep -q "soft nofile 65536" /etc/security/limits.conf; then
+              cat >> /etc/security/limits.conf << EOF
+* soft nofile 65536
+* hard nofile 65536
+EOF
+            fi
+
+            # Optimize sysctl
+            if ! grep -q "vm.max_map_count=262144" /etc/sysctl.conf; then
+              cat >> /etc/sysctl.conf << EOF
+
+# Docker optimizations
+vm.max_map_count=262144
+fs.file-max=65536
+net.core.somaxconn=1024
+net.ipv4.tcp_max_syn_backlog=2048
+EOF
+              sysctl -p
+            fi
+
+            # Configure Docker daemon
+            mkdir -p /etc/docker
+            cat > /etc/docker/daemon.json << EOF
+{
+  "log-driver": "json-file",
+  "log-opts": {
+    "max-size": "10m",
+    "max-file": "3"
+  },
+  "storage-driver": "overlay2"
+}
+EOF
+
+            systemctl restart docker
+
+            echo ""
+            echo "✓ Server setup complete!"
+            echo "  Docker: $(docker --version)"
+            echo "  Docker Compose: $(docker-compose --version)"
+            echo "  Deploy user: $APP_USER"
+            echo "  App directory: $APP_DIR"
+          ENDSSH
+
+          echo ""
+          echo "Next steps:"
+          echo "1. Update VPS_HOST secret to: $SERVER_IP"
+          echo "2. Trigger the 'Deploy to Production' workflow to deploy the application"

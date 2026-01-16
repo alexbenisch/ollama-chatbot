@@ -1,0 +1,214 @@
+name: ChromaDB Health & Maintenance
+
+on:
+  workflow_dispatch: # Manual trigger
+    inputs:
+      action:
+        description: "Action to perform"
+        required: true
+        type: choice
+        options:
+          - health-check
+          - backup
+          - restore
+          - optimize
+        default: "health-check"
+
+  schedule:
+    - cron: "0 */6 * * *" # Every 6 hours automatic health check
+
+env:
+  CHROMADB_CONTAINER: chromadb
+  BACKUP_RETENTION_DAYS: 7
+
+jobs:
+  chromadb-health:
+    name: ChromaDB ${{ github.event.inputs.action || 'health-check' }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup SSH
+        if: github.event.inputs.action != 'health-check' || github.event_name == 'schedule'
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.VPS_SSH_KEY }}
+
+      - name: Run Health Check
+        if: github.event.inputs.action == 'health-check' || github.event_name == 'schedule'
+        run: |
+          echo "🔍 Checking ChromaDB health..."
+
+          ssh -o StrictHostKeyChecking=no root@${{ secrets.VPS_HOST }} << 'ENDSSH'
+            set -e
+            
+            # Check if container is running
+            if ! docker ps | grep -q chromadb; then
+              echo "❌ ChromaDB container is not running!"
+              exit 1
+            fi
+            
+            echo "✓ ChromaDB container is running"
+            
+            # Check memory usage
+            MEMORY_USAGE=$(docker stats --no-stream --format "{{.MemUsage}}" chromadb | awk '{print $1}')
+            MEMORY_LIMIT=$(docker stats --no-stream --format "{{.MemUsage}}" chromadb | awk '{print $3}')
+            
+            echo "📊 Memory Usage: $MEMORY_USAGE / $MEMORY_LIMIT"
+            
+            # Check CPU usage
+            CPU_USAGE=$(docker stats --no-stream --format "{{.CPUPerc}}" chromadb)
+            echo "📊 CPU Usage: $CPU_USAGE"
+            
+            # Check health endpoint
+            if docker exec chromadb curl -f http://localhost:8000/api/v1/heartbeat 2>/dev/null; then
+              echo "✓ ChromaDB API is responding"
+            else
+              echo "❌ ChromaDB API is not responding!"
+              exit 1
+            fi
+            
+            # Check collection count
+            COLLECTIONS=$(docker exec chromadb curl -s http://localhost:8000/api/v1/collections | jq '. | length' 2>/dev/null || echo "0")
+            echo "📚 Collections: $COLLECTIONS"
+            
+            # Check disk usage
+            DISK_USAGE=$(docker exec chromadb du -sh /chroma/chroma 2>/dev/null | awk '{print $1}')
+            echo "💾 Disk Usage: $DISK_USAGE"
+            
+            echo ""
+            echo "✅ ChromaDB health check passed!"
+          ENDSSH
+
+      - name: Create Backup
+        if: github.event.inputs.action == 'backup'
+        run: |
+          echo "💾 Creating ChromaDB backup..."
+
+          ssh -o StrictHostKeyChecking=no root@${{ secrets.VPS_HOST }} << 'ENDSSH'
+            set -e
+            
+            BACKUP_DIR="/root/backups/chromadb"
+            TIMESTAMP=$(date +%Y%m%d_%H%M%S)
+            BACKUP_FILE="chromadb_backup_${TIMESTAMP}.tar.gz"
+            
+            mkdir -p $BACKUP_DIR
+            
+            # Stop writes (optional - comment out if you want hot backup)
+            # docker exec chromadb curl -X POST http://localhost:8000/api/v1/pre-flight-checks
+            
+            # Create backup
+            echo "Creating backup: $BACKUP_FILE"
+            docker run --rm \
+              --volumes-from chromadb \
+              -v $BACKUP_DIR:/backup \
+              alpine tar czf /backup/$BACKUP_FILE /chroma/chroma
+            
+            echo "✓ Backup created: $BACKUP_FILE"
+            
+            # List backups
+            echo ""
+            echo "Available backups:"
+            ls -lh $BACKUP_DIR/
+            
+            # Cleanup old backups (keep last 7 days)
+            find $BACKUP_DIR -name "chromadb_backup_*.tar.gz" -mtime +7 -delete
+            
+            echo "✓ Old backups cleaned up"
+          ENDSSH
+
+      - name: Restore Backup
+        if: github.event.inputs.action == 'restore'
+        run: |
+          echo "♻️ Restoring ChromaDB backup..."
+          echo "⚠️  This will OVERWRITE current data!"
+
+          ssh -o StrictHostKeyChecking=no root@${{ secrets.VPS_HOST }} << 'ENDSSH'
+            set -e
+            
+            BACKUP_DIR="/root/backups/chromadb"
+            
+            # Find latest backup
+            LATEST_BACKUP=$(ls -t $BACKUP_DIR/chromadb_backup_*.tar.gz 2>/dev/null | head -1)
+            
+            if [ -z "$LATEST_BACKUP" ]; then
+              echo "❌ No backup found in $BACKUP_DIR"
+              exit 1
+            fi
+            
+            echo "Found backup: $LATEST_BACKUP"
+            
+            # Stop ChromaDB
+            echo "Stopping ChromaDB..."
+            docker compose -f /root/local-ollama-chatbot/scripts/docker-compose.yml stop chromadb
+            
+            # Restore backup
+            echo "Restoring backup..."
+            docker run --rm \
+              --volumes-from chromadb \
+              -v $BACKUP_DIR:/backup \
+              alpine sh -c "rm -rf /chroma/chroma/* && tar xzf $LATEST_BACKUP -C /"
+            
+            # Start ChromaDB
+            echo "Starting ChromaDB..."
+            docker compose -f /root/local-ollama-chatbot/scripts/docker-compose.yml start chromadb
+            
+            # Wait for health
+            sleep 10
+            docker exec chromadb curl -f http://localhost:8000/api/v1/heartbeat
+            
+            echo "✓ Backup restored successfully!"
+          ENDSSH
+
+      - name: Optimize ChromaDB
+        if: github.event.inputs.action == 'optimize'
+        run: |
+          echo "🔧 Optimizing ChromaDB..."
+
+          ssh -o StrictHostKeyChecking=no root@${{ secrets.VPS_HOST }} << 'ENDSSH'
+            set -e
+            
+            echo "Checking ChromaDB collections..."
+            
+            # Get collections and their stats
+            docker exec chromadb curl -s http://localhost:8000/api/v1/collections | \
+              jq -r '.[] | "\(.name): \(.metadata)"' 2>/dev/null || echo "No collections found"
+            
+            # Check for fragmentation
+            DISK_USAGE_BEFORE=$(docker exec chromadb du -sh /chroma/chroma 2>/dev/null | awk '{print $1}')
+            echo "Disk usage before: $DISK_USAGE_BEFORE"
+            
+            # Restart container to flush memory
+            echo "Restarting ChromaDB to optimize memory..."
+            docker compose -f /root/local-ollama-chatbot/scripts/docker-compose.yml restart chromadb
+            
+            # Wait for health
+            sleep 15
+            docker exec chromadb curl -f http://localhost:8000/api/v1/heartbeat
+            
+            DISK_USAGE_AFTER=$(docker exec chromadb du -sh /chroma/chroma 2>/dev/null | awk '{print $1}')
+            echo "Disk usage after: $DISK_USAGE_AFTER"
+            
+            echo "✓ Optimization complete!"
+          ENDSSH
+
+      - name: Send Notification
+        if: failure()
+        run: |
+          echo "❌ ChromaDB maintenance job failed!"
+          echo "Check the logs above for details"
+          # Add your notification logic here (Slack, Discord, Email, etc.)
+
+      - name: Summary
+        if: always()
+        run: |
+          echo ""
+          echo "==================================================="
+          echo "ChromaDB Maintenance Summary"
+          echo "==================================================="
+          echo "Action: ${{ github.event.inputs.action || 'health-check' }}"
+          echo "Status: ${{ job.status }}"
+          echo "Timestamp: $(date -u +"%Y-%m-%d %H:%M:%S UTC")"
+          echo "==================================================="

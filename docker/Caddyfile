@@ -1,0 +1,13 @@
+# Update these domains for your deployment
+# For local development, use localhost:
+# localhost:80 {
+#     reverse_proxy fastapi:8000
+# }
+
+api.example.com {
+    reverse_proxy fastapi:8000
+}
+
+chat.example.com {
+    reverse_proxy chat-ui:3000
+}

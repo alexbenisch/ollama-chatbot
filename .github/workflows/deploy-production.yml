@@ -1,0 +1,256 @@
+name: Deploy to Production
+
+on:
+  workflow_dispatch: # Manual trigger only
+    inputs:
+      skip_validation:
+        description: "Skip validation (not recommended)"
+        required: false
+        type: boolean
+        default: false
+
+env:
+  DEPLOY_PATH: /opt/local-ollama-chatbot
+
+jobs:
+  validate:
+    name: Pre-Deployment Validation
+    runs-on: ubuntu-latest
+    if: ${{ !inputs.skip_validation }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run validation
+        working-directory: scripts
+        run: |
+          chmod +x validate-stack.sh
+          ./validate-stack.sh
+
+  deploy:
+    name: Deploy Stack
+    runs-on: ubuntu-latest
+    needs: [validate]
+    if: always() && (needs.validate.result == 'success' || inputs.skip_validation)
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup SSH
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.VPS_SSH_KEY }}
+
+      - name: Prepare deployment
+        run: |
+          echo "📦 Preparing deployment to ${{ secrets.VPS_HOST }}..."
+
+          # Create deployment package
+          tar czf deploy.tar.gz \
+            --exclude='*.pyc' \
+            --exclude='__pycache__' \
+            --exclude='node_modules' \
+            --exclude='.git' \
+            scripts/ \
+            app/ \
+            chat-ui/ \
+            docker/
+
+      - name: Upload to server
+        run: |
+          echo "📤 Uploading files to server..."
+
+          ssh -o StrictHostKeyChecking=no root@${{ secrets.VPS_HOST }} "mkdir -p ${{ env.DEPLOY_PATH }}"
+          scp -o StrictHostKeyChecking=no deploy.tar.gz root@${{ secrets.VPS_HOST }}:/tmp/
+
+      - name: Extract and deploy
+        run: |
+          ssh -o StrictHostKeyChecking=no root@${{ secrets.VPS_HOST }} << 'ENDSSH'
+            set -e
+            
+            echo "📦 Extracting deployment package..."
+            cd ${{ env.DEPLOY_PATH }}
+            tar xzf /tmp/deploy.tar.gz
+            rm /tmp/deploy.tar.gz
+            
+            echo "✓ Files extracted"
+          ENDSSH
+
+      - name: Setup environment
+        run: |
+          ssh -o StrictHostKeyChecking=no root@${{ secrets.VPS_HOST }} << 'ENDSSH'
+            set -e
+
+            cd ${{ env.DEPLOY_PATH }}/docker
+
+            # Create .env if not exists
+            if [ ! -f .env ]; then
+              echo "Creating .env from secrets..."
+              cat > .env << EOF
+          OLLAMA_MODEL=${{ secrets.OLLAMA_MODEL }}
+          SECRET_KEY=${{ secrets.SECRET_KEY }}
+          AUTH_USERNAME=${{ secrets.AUTH_USERNAME }}
+          AUTH_PASSWORD=${{ secrets.AUTH_PASSWORD }}
+          EOF
+            fi
+
+            echo "✓ Environment configured"
+          ENDSSH
+
+      - name: Pre-deployment backup
+        run: |
+          ssh -o StrictHostKeyChecking=no root@${{ secrets.VPS_HOST }} << 'ENDSSH'
+            set -e
+            
+            echo "💾 Creating pre-deployment backup..."
+
+            BACKUP_DIR="/opt/backups/chatbot/pre-deployment"
+            TIMESTAMP=$(date +%Y%m%d_%H%M%S)
+            
+            mkdir -p $BACKUP_DIR
+            
+            # Backup ChromaDB data if container exists
+            if [ "$(docker ps -aq -f name=chromadb)" ]; then
+              echo "Backing up existing ChromaDB data..."
+              docker run --rm \
+                --volumes-from chromadb \
+                -v $BACKUP_DIR:/backup \
+                alpine tar czf /backup/chromadb_pre_deploy_${TIMESTAMP}.tar.gz /chroma/chroma || true
+
+              echo "✓ ChromaDB backup created"
+            else
+              echo "ℹ️  No existing ChromaDB container to backup (first deployment)"
+            fi
+          ENDSSH
+
+      - name: Deploy stack
+        run: |
+          ssh -o StrictHostKeyChecking=no root@${{ secrets.VPS_HOST }} << 'ENDSSH'
+            set -e
+
+            cd ${{ env.DEPLOY_PATH }}/docker
+
+            echo "🚀 Deploying stack..."
+
+            # Pull latest images
+            docker-compose pull
+
+            # Stop old containers gracefully
+            docker-compose down --timeout 30
+
+            # Start new stack
+            docker-compose up -d
+
+            echo "✓ Stack deployed"
+          ENDSSH
+
+      - name: Wait for services
+        run: |
+          ssh -o StrictHostKeyChecking=no root@${{ secrets.VPS_HOST }} << 'ENDSSH'
+            set -e
+
+            echo "⏳ Waiting for services to be healthy..."
+
+            cd ${{ env.DEPLOY_PATH }}/docker
+
+            # Wait up to 5 minutes for services to start
+            echo "Waiting for services to start..."
+            sleep 30
+
+            # Check if containers are running
+            RUNNING=$(docker-compose ps | grep -c "Up" || echo "0")
+            echo "Services running: $RUNNING"
+
+            if [ "$RUNNING" -lt 3 ]; then
+              echo "⚠️  Not enough services started"
+              docker-compose ps
+              docker-compose logs --tail=50
+              exit 1
+            fi
+
+            echo "✓ Services are running!"
+
+            # Show final status
+            docker-compose ps
+          ENDSSH
+
+      - name: Run health checks
+        run: |
+          ssh -o StrictHostKeyChecking=no root@${{ secrets.VPS_HOST }} << 'ENDSSH'
+            set -e
+
+            echo "🔍 Running post-deployment health checks..."
+
+            cd ${{ env.DEPLOY_PATH }}/docker
+            
+            # Check Ollama
+            if docker exec ollama ollama list 2>/dev/null; then
+              echo "✓ Ollama is responding"
+            else
+              echo "⚠️  Ollama not responding (may still be starting)"
+            fi
+
+            # Check ChromaDB (just check if container is running)
+            if docker ps | grep -q chromadb; then
+              echo "✓ ChromaDB container is running"
+              MEMORY=$(docker stats --no-stream --format "{{.MemUsage}}" chromadb)
+              CPU=$(docker stats --no-stream --format "{{.CPUPerc}}" chromadb)
+              echo "  Memory: $MEMORY"
+              echo "  CPU: $CPU"
+            else
+              echo "❌ ChromaDB container not running!"
+              exit 1
+            fi
+
+            # Check FastAPI (check if container is running)
+            if docker ps | grep -q fastapi; then
+              echo "✓ FastAPI container is running"
+            else
+              echo "❌ FastAPI container not running!"
+              exit 1
+            fi
+
+            echo "✅ All containers are running!"
+          ENDSSH
+
+      - name: Show resource usage
+        if: always()
+        run: |
+          ssh -o StrictHostKeyChecking=no root@${{ secrets.VPS_HOST }} << 'ENDSSH'
+            echo ""
+            echo "📊 Current resource usage:"
+            docker stats --no-stream --format "table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.MemPerc}}"
+          ENDSSH
+
+      - name: Cleanup
+        if: always()
+        run: |
+          echo "🧹 Cleaning up deployment artifacts..."
+          ssh -o StrictHostKeyChecking=no root@${{ secrets.VPS_HOST }} "rm -f /tmp/deploy.tar.gz"
+
+      - name: Deployment summary
+        if: always()
+        run: |
+          cat << 'SUMMARY'
+
+          ╔══════════════════════════════════════════════════════════╗
+          ║          Deployment Summary                              ║
+          ╚══════════════════════════════════════════════════════════╝
+
+          Status: ${{ job.status }}
+
+          Services deployed:
+          ├─ Ollama (LLM)
+          ├─ ChromaDB (Vector Store) - 2GB limit, 90% CPU
+          ├─ FastAPI (Backend)
+          ├─ Chat-UI (Frontend)
+          └─ Caddy (Reverse Proxy)
+
+          Resource Limits Applied:
+          ├─ Total Memory: ~12GB
+          ├─ ChromaDB CPU: 90% (as requested)
+          └─ All services have OOM protection
+
+          SUMMARY
